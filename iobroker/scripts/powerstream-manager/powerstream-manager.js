@@ -1,6 +1,6 @@
-const ecoflowTarget = 'ecoflow-mqtt.0.HW51xxx.inverter_heartbeat.permanentWatts';
-const solarPower = 'ecoflow-mqtt.0.HW51xxx.inverter_heartbeat.pvToInvWatts';
+const ecoflowTarget = 'ecoflow-mqtt.0.HW51ZEH4SF687397.inverter_heartbeat.permanentWatts';
 const netPower = 'mqtt.0.vzlogger.data.chn1.agg';
+const solarPower = 'ecoflow-mqtt.0.HW51ZEH4SF687397.inverter_heartbeat.pvToInvWatts';
 
 const maxPowerFromBattery = 300;
 const intervalSec = 30;
@@ -9,7 +9,7 @@ const maxStep = 100;
 
 const gainNormal = 0.5;     // Standard regulation when grid power is positive (grid import)
 const gainFastDown = 1.2;   // Faster reaction when feeding into the grid (negative grid power)
-const deadband = 15;        // Deadband in watts – no regulation within ±15 W
+const deadband = 10;        // Deadband in watts – no regulation within ±15 W
 
 let currentOutput = 0;
 let netHistory = [];
