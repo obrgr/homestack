@@ -18,6 +18,12 @@ const ID_WASSERTANK_LITER =
 const WATER_FILTER_SIZE = 5;
 
 /*
+ * Den Tankwert nur in diesem Abstand auswerten.
+ * Häufigere MQTT-Updates des Ultraschallsensors werden ignoriert.
+ */
+const WATER_SAMPLE_INTERVAL_MINUTES = 3;
+
+/*
  * Änderungen unter diesem Wert werden ignoriert.
  */
 const WATER_MIN_CHANGE_LITERS = 5;
@@ -51,8 +57,14 @@ const ID_WATER_COLLECTED =
 const ID_WATER_USED =
     '0_userdata.0.telegram.tagesstatistik.water_used';
 
+const ID_WATER_BALANCE =
+    '0_userdata.0.telegram.tagesstatistik.water_balance';
+
 const ID_LAST_VOLUME =
     '0_userdata.0.telegram.tagesstatistik.last_volume';
+
+const ID_STATISTICS_DATE =
+    '0_userdata.0.telegram.tagesstatistik.date';
 
 
 // --------------------------------------------------
@@ -96,6 +108,14 @@ function formatLiters(value) {
     return value.toLocaleString('de-DE', {
         maximumFractionDigits: 0
     });
+}
+
+
+function getLocalDateKey() {
+    return formatDate(
+        new Date(),
+        'YYYY-MM-DD'
+    );
 }
 
 
@@ -182,12 +202,37 @@ createState(
 
 
 createState(
+    ID_WATER_BALANCE,
+    0,
+    {
+        type: 'number',
+        name: 'Absolute Wasseränderung des Tages',
+        unit: 'l',
+        read: true,
+        write: true
+    }
+);
+
+
+createState(
     ID_LAST_VOLUME,
     null,
     {
         type: 'number',
         name: 'Letzter geglätteter Tankinhalt',
         unit: 'l',
+        read: true,
+        write: true
+    }
+);
+
+
+createState(
+    ID_STATISTICS_DATE,
+    '',
+    {
+        type: 'string',
+        name: 'Datum der Tagesstatistik',
         read: true,
         write: true
     }
@@ -202,6 +247,8 @@ on({
     id: ID_TEMPERATUR,
     change: 'ne'
 }, function (obj) {
+
+    ensureCurrentDay();
 
     const temperature = Number(
         obj.state.val
@@ -273,16 +320,14 @@ on({
 // Tankmessung glätten und auswerten
 // --------------------------------------------------
 
-on({
-    id: ID_WASSERTANK_LITER,
-    change: 'ne'
-}, function (obj) {
+function evaluateWaterLevel() {
 
-    const rawVolume = Number(
-        obj.state.val
-    );
+    ensureCurrentDay();
 
-    if (!Number.isFinite(rawVolume)) {
+    const rawVolume =
+        getNumber(ID_WASSERTANK_LITER);
+
+    if (rawVolume === null) {
         return;
     }
 
@@ -416,6 +461,15 @@ on({
             true
         );
 
+        const balance =
+            getNumber(ID_WATER_BALANCE) || 0;
+
+        setState(
+            ID_WATER_BALANCE,
+            balance + difference,
+            true
+        );
+
         log(
             `Wasser aufgefangen: +${difference.toFixed(0)} Liter`
         );
@@ -435,6 +489,15 @@ on({
             true
         );
 
+        const balance =
+            getNumber(ID_WATER_BALANCE) || 0;
+
+        setState(
+            ID_WATER_BALANCE,
+            balance + difference,
+            true
+        );
+
         log(
             `Wasser entnommen: ${Math.abs(difference).toFixed(0)} Liter`
         );
@@ -450,7 +513,17 @@ on({
         filteredVolume,
         true
     );
-});
+}
+
+
+/*
+ * Der Sensor darf beliebig oft neue Werte liefern. Für die Statistik wird
+ * lediglich alle drei Minuten eine Stichprobe in den Medianfilter aufgenommen.
+ */
+schedule(
+    `*/${WATER_SAMPLE_INTERVAL_MINUTES} * * * *`,
+    evaluateWaterLevel
+);
 
 
 // --------------------------------------------------
@@ -458,6 +531,8 @@ on({
 // --------------------------------------------------
 
 function getDailyStatus() {
+
+    ensureCurrentDay();
 
     const minTemp =
         getNumber(ID_MIN_TEMP);
@@ -470,6 +545,9 @@ function getDailyStatus() {
 
     const used =
         getNumber(ID_WATER_USED) || 0;
+
+    const balance =
+        getNumber(ID_WATER_BALANCE) || 0;
 
     const percent =
         getNumber(ID_WASSERTANK_PROZENT);
@@ -505,7 +583,6 @@ function getDailyStatus() {
         );
     }
 
-/*
     lines.push('');
     lines.push('💧 Wasser');
 
@@ -518,7 +595,11 @@ function getDailyStatus() {
     lines.push(
         `🚰 Entnommen: ${formatLiters(used)} Liter`
     );
-*/
+
+
+    lines.push(
+        `➕/➖ Änderung: ${balance >= 0 ? '+' : ''}${formatLiters(balance)} Liter`
+    );
 
     if (
         percent !== null &&
@@ -594,8 +675,22 @@ function resetDailyStatistics() {
 
 
     setState(
+        ID_WATER_BALANCE,
+        0,
+        true
+    );
+
+
+    setState(
         ID_LAST_VOLUME,
         currentVolume,
+        true
+    );
+
+
+    setState(
+        ID_STATISTICS_DATE,
+        getLocalDateKey(),
         true
     );
 
@@ -609,6 +704,25 @@ function resetDailyStatistics() {
     log(
         'Telegram Tagesstatistik zurückgesetzt.'
     );
+}
+
+
+/*
+ * Falls das Script um Mitternacht nicht lief, wird der Tageswechsel
+ * beim Start beziehungsweise beim nächsten Messwert nachgeholt.
+ */
+function ensureCurrentDay() {
+
+    const dateState = getState(ID_STATISTICS_DATE);
+
+    const statisticsDate =
+        dateState && typeof dateState.val === 'string'
+            ? dateState.val
+            : '';
+
+    if (statisticsDate !== getLocalDateKey()) {
+        resetDailyStatistics();
+    }
 }
 
 
@@ -637,9 +751,6 @@ function sendDailyStatus() {
     );
 
 
-    setTimeout(() => {
-        resetDailyStatistics();
-    }, 2000);
 }
 
 //sendDailyStatus();
@@ -650,6 +761,18 @@ function sendDailyStatus() {
 schedule('0 21 * * *', () => {
     sendDailyStatus();
 });
+
+
+// Tageswerte unabhängig vom Versand um Mitternacht zurücksetzen.
+schedule('0 0 * * *', () => {
+    resetDailyStatistics();
+});
+
+
+// createState beim Scriptstart kurz Zeit zur Initialisierung geben.
+setTimeout(() => {
+    ensureCurrentDay();
+}, 2000);
 
 
 log(
