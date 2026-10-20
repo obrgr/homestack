@@ -1,24 +1,25 @@
 /*
- * ioBroker Remko AC automation
+ * Remko Klimaanlage - ioBroker JavaScript
  *
  * Einschalten:
- * - Innen > START_THRESHOLD
- * - Außen >= OUTDOOR_STOP_THRESHOLD
- * - beide Fenster geschlossen
- * - beide Fenster mindestens WINDOW_CLOSE_DELAY geschlossen
+ * - Innen > 27 °C
+ * - Außen >= 26.5 °C
+ * - Beide Fenster geschlossen
+ * - Nach Fensterschließung 60 Sekunden warten
  *
  * Ausschalten:
- * - Innen < STOP_THRESHOLD
- * - Außen < OUTDOOR_STOP_THRESHOLD
- * - mindestens ein Fenster länger als WINDOW_OPEN_DELAY offen
+ * - Innen < 26.5 °C
+ * - Außen < 26.5 °C
+ * - Mindestens ein Fenster 60 Sekunden offen
  *
- * Alle Ereignisse laufen über eine zentrale Steuerfunktion.
+ * MQTT RESEND wird als String gesendet.
+ * Alle Schaltsequenzen werden serialisiert.
  */
 
 
-/* ============================================================
- * DATA POINTS
- * ============================================================ */
+/* =====================================================
+ * DATENPUNKTE
+ * ===================================================== */
 
 const INDOOR_TEMPERATURE =
     'hm-rpc.0.LEQ0779337.4.ACTUAL_TEMPERATURE';
@@ -31,7 +32,6 @@ const WINDOW_1 =
 
 const WINDOW_2 =
     'hm-rpc.0.MEQ0616042.1.STATE';
-
 
 const REMKO_POWER =
     'mqtt.0.remko.ac.power';
@@ -46,298 +46,399 @@ const REMKO_RESEND =
     'mqtt.0.remko.ac.resend';
 
 
-/* ============================================================
- * SETTINGS
- * ============================================================ */
+/* =====================================================
+ * EINSTELLUNGEN
+ * ===================================================== */
 
-// AC einschalten oberhalb dieser Innentemperatur.
 const START_THRESHOLD = 27;
-
-// AC ausschalten unterhalb dieser Innentemperatur.
 const STOP_THRESHOLD = 26.5;
-
-// Unterhalb dieser Außentemperatur AC ausschalten.
 const OUTDOOR_STOP_THRESHOLD = 26.5;
 
-// Solltemperatur der Klimaanlage.
 const TARGET_TEMPERATURE = 28;
 
+// Verzögerungen in Sekunden
+const WINDOW_OPEN_DELAY = 60;
+const WINDOW_CLOSE_DELAY = 60;
 
-/*
- * Fenster-Verzögerungen
- *
- * Beispiele:
- *
- * 30 * 1000        = 30 Sekunden
- * 60 * 1000        = 1 Minute
- * 2 * 60 * 1000    = 2 Minuten
- * 5 * 60 * 1000    = 5 Minuten
- */
-
-// Fenster muss so lange offen sein,
-// bevor die Klima ausgeschaltet wird.
-const WINDOW_OPEN_DELAY = 60 * 1000;
-
-// Beide Fenster müssen so lange geschlossen sein,
-// bevor die Klima wieder eingeschaltet werden darf.
-const WINDOW_CLOSE_DELAY = 60 * 1000;
+// Verzögerungen in Millisekunden
+const OPEN_DELAY_MS = WINDOW_OPEN_DELAY * 1000;
+const CLOSE_DELAY_MS = WINDOW_CLOSE_DELAY * 1000;
 
 
-/* ============================================================
- * INTERNAL STATE
- * ============================================================ */
+/* =====================================================
+ * INTERNE VARIABLEN
+ * ===================================================== */
 
 let windowOpenTimer = null;
 let windowCloseTimer = null;
 
-// Verhindert parallele MQTT-Schaltsequenzen.
-let switchingInProgress = false;
+let windowOpenSince = null;
+let windowsClosedSince = null;
 
-// Falls während einer Schaltsequenz ein neues Ereignis kommt,
-// wird danach nochmals geprüft.
+// Zeitpunkt, ab dem nach einer Fensterschließung
+// wieder eingeschaltet werden darf.
+let restartAllowedAt = 0;
+
+// Merker für die Temperatur-Hysterese
+let coolingDemand = false;
+
+// Verhindert parallele Schaltsequenzen
+let switchingInProgress = false;
 let reevaluationRequested = false;
 
+// Verhindert veraltete Timer-Aktionen
+let windowGeneration = 0;
 
-/* ============================================================
- * HELPER FUNCTIONS
- * ============================================================ */
 
-const wait = milliseconds =>
-    new Promise(resolve => setTimeout(resolve, milliseconds));
+/* =====================================================
+ * HILFSFUNKTIONEN
+ * ===================================================== */
+
+const wait = ms =>
+    new Promise(resolve => setTimeout(resolve, ms));
+
+
+function readTemperature(id) {
+    const state = getState(id);
+
+    if (
+        !state ||
+        state.val === null ||
+        state.val === undefined ||
+        state.val === ''
+    ) {
+        return NaN;
+    }
+
+    const value = Number(state.val);
+    return Number.isFinite(value) ? value : NaN;
+}
 
 
 function getIndoorTemperature() {
-    return Number(
-        getState(INDOOR_TEMPERATURE)?.val
-    );
+    return readTemperature(INDOOR_TEMPERATURE);
 }
 
 
 function getOutdoorTemperature() {
-    return Number(
-        getState(OUTDOOR_TEMPERATURE)?.val
-    );
+    return readTemperature(OUTDOOR_TEMPERATURE);
 }
 
 
-function isWindow1Open() {
-    return getState(WINDOW_1)?.val === true;
-}
+/*
+ * Homematic:
+ * true  = offen
+ * false = geschlossen
+ *
+ * Andere Werte gelten als unbekannt.
+ */
+function getWindowState(id) {
+    const value = getState(id)?.val;
 
+    if (value === true) return 'open';
+    if (value === false) return 'closed';
 
-function isWindow2Open() {
-    return getState(WINDOW_2)?.val === true;
+    return 'unknown';
 }
 
 
 function areAllWindowsClosed() {
-    return !isWindow1Open() && !isWindow2Open();
+    return (
+        getWindowState(WINDOW_1) === 'closed' &&
+        getWindowState(WINDOW_2) === 'closed'
+    );
+}
+
+
+function isAnyWindowOpen() {
+    return (
+        getWindowState(WINDOW_1) === 'open' ||
+        getWindowState(WINDOW_2) === 'open'
+    );
 }
 
 
 function getWindowStatusText() {
+    const translate = state => {
+        if (state === 'open') return 'offen';
+        if (state === 'closed') return 'geschlossen';
+        return 'unbekannt';
+    };
+
     return (
-        `Fenster 1: ${isWindow1Open() ? 'offen' : 'geschlossen'}, ` +
-        `Fenster 2: ${isWindow2Open() ? 'offen' : 'geschlossen'}`
+        'Fenster 1: ' +
+        translate(getWindowState(WINDOW_1)) +
+        ', Fenster 2: ' +
+        translate(getWindowState(WINDOW_2))
     );
 }
 
 
-function isAirConditionerOn() {
-    return getState(REMKO_POWER)?.val === true;
+/*
+ * Unterstützt sowohl Boolean als auch String.
+ * Bei unbekanntem Wert wird null zurückgegeben.
+ */
+function getPowerState() {
+    const value = getState(REMKO_POWER)?.val;
+
+    if (value === true || value === 'true') return true;
+    if (value === false || value === 'false') return false;
+
+    return null;
 }
 
 
-/* ============================================================
- * AC SWITCHING
- * ============================================================ */
+/*
+ * MQTT-Werte passend zum ioBroker-Objekttyp
+ * schreiben.
+ *
+ * resend wird ausdrücklich als String gesendet.
+ */
+function normalizeMqttValue(id, value) {
+    if (id === REMKO_RESEND) {
+        return String(value);
+    }
+
+    const type = getObject(id)?.common?.type;
+
+    if (type === 'string') return String(value);
+    if (type === 'boolean') return value === true;
+    if (type === 'number') return Number(value);
+
+    return value;
+}
+
+
+async function writeMqtt(id, value, ack = false) {
+    await setStateAsync(
+        id,
+        normalizeMqttValue(id, value),
+        ack
+    );
+}
+
+
+/* =====================================================
+ * TEMPERATUR-HYSTERESE
+ * ===================================================== */
+
+function updateCoolingDemand() {
+    const indoor = getIndoorTemperature();
+
+    if (!Number.isFinite(indoor)) {
+        return;
+    }
+
+    if (indoor > START_THRESHOLD) {
+        coolingDemand = true;
+    } else if (indoor < STOP_THRESHOLD) {
+        coolingDemand = false;
+    }
+}
+
+
+/* =====================================================
+ * MQTT SCHALTSEQUENZEN
+ * ===================================================== */
+
+async function sendResend() {
+    // String statt Boolean: behebt die Warning.
+    await writeMqtt(REMKO_RESEND, 'true', false);
+
+    await wait(250);
+
+    // Nur lokal zurücksetzen, kein neuer Befehl.
+    await writeMqtt(REMKO_RESEND, 'false', true);
+}
+
 
 async function switchOnAirConditioner() {
+    log(
+        'Remko AC wird eingeschaltet. ' +
+        'Solltemperatur: ' +
+        TARGET_TEMPERATURE + ' °C.',
+        'info'
+    );
 
-    if (switchingInProgress) {
-        reevaluationRequested = true;
+    await writeMqtt(
+        REMKO_TEMPERATURE,
+        TARGET_TEMPERATURE
+    );
+
+    await wait(250);
+
+    await writeMqtt(REMKO_SWING, true);
+
+    await wait(250);
+
+    // Vor dem tatsächlichen Einschalten
+    // alle Bedingungen erneut prüfen.
+    if (!maySwitchOn()) {
+        log(
+            'Einschalten abgebrochen: ' +
+            'Bedingungen nicht mehr erfüllt.',
+            'info'
+        );
         return;
     }
 
-    if (isAirConditionerOn()) {
-        return;
-    }
+    await writeMqtt(REMKO_POWER, true);
 
-    switchingInProgress = true;
+    await wait(500);
 
-    try {
+    await sendResend();
 
-        const indoorTemperature = getIndoorTemperature();
-
-        log(
-            `Remko AC wird eingeschaltet. ` +
-            `Innen: ${indoorTemperature} °C, ` +
-            `Solltemperatur: ${TARGET_TEMPERATURE} °C.`,
-            'info'
-        );
-
-
-        /*
-         * Zuerst kompletten Zielzustand setzen.
-         */
-        await setStateAsync(
-            REMKO_TEMPERATURE,
-            TARGET_TEMPERATURE,
-            false
-        );
-
-        await wait(250);
-
-
-        await setStateAsync(
-            REMKO_SWING,
-            true,
-            false
-        );
-
-        await wait(250);
-
-
-        /*
-         * Danach einschalten.
-         */
-        await setStateAsync(
-            REMKO_POWER,
-            true,
-            false
-        );
-
-        await wait(500);
-
-
-        /*
-         * Kompletten Zustand nochmals senden.
-         */
-        await setStateAsync(
-            REMKO_RESEND,
-            true,
-            false
-        );
-
-        await wait(250);
-
-
-        /*
-         * Virtuellen Button lokal zurücksetzen.
-         */
-        await setStateAsync(
-            REMKO_RESEND,
-            false,
-            true
-        );
-
-
-        log(
-            'Remko AC Einschaltsequenz abgeschlossen.',
-            'info'
-        );
-
-    } catch (error) {
-
-        log(
-            `Fehler beim Einschalten der Remko AC: ` +
-            `${error.stack || error}`,
-            'error'
-        );
-
-    } finally {
-
-        switchingInProgress = false;
-
-        /*
-         * Falls während der Schaltsequenz etwas passiert ist,
-         * nochmals den aktuellen Zustand prüfen.
-         */
-        if (reevaluationRequested) {
-
-            reevaluationRequested = false;
-
-            setTimeout(() => {
-                evaluateAirConditioner(
-                    'Erneute Prüfung nach Schaltvorgang.'
-                );
-            }, 100);
-        }
-    }
+    log(
+        'Remko AC Einschaltsequenz abgeschlossen.',
+        'info'
+    );
 }
 
 
 async function switchOffAirConditioner(reason) {
+    log(
+        reason + ' Remko AC wird ausgeschaltet.',
+        'info'
+    );
 
-    if (switchingInProgress) {
-        reevaluationRequested = true;
-        return;
+    await writeMqtt(REMKO_POWER, false);
+
+    await wait(500);
+
+    await sendResend();
+
+    log(
+        'Remko AC Ausschaltsequenz abgeschlossen.',
+        'info'
+    );
+}
+
+
+/* =====================================================
+ * FENSTER- UND STARTFREIGABE
+ * ===================================================== */
+
+function maySwitchOn() {
+    const outdoor = getOutdoorTemperature();
+
+    return (
+        coolingDemand &&
+        Number.isFinite(getIndoorTemperature()) &&
+        Number.isFinite(outdoor) &&
+        outdoor >= OUTDOOR_STOP_THRESHOLD &&
+        areAllWindowsClosed() &&
+        Date.now() >= restartAllowedAt
+    );
+}
+
+
+function windowOffRequired() {
+    // Bei unbekanntem Fensterstatus vorsichtshalber
+    // kein Einschalten und bei laufender Klima
+    // Ausschalten nach der Offen-Verzögerung.
+    if (areAllWindowsClosed()) {
+        return false;
     }
 
-    if (!isAirConditionerOn()) {
+    return (
+        windowOpenSince !== null &&
+        Date.now() - windowOpenSince >= OPEN_DELAY_MS
+    );
+}
+
+
+/* =====================================================
+ * ZENTRALE STEUERUNG
+ * ===================================================== */
+
+async function evaluateAirConditioner(reason) {
+    if (switchingInProgress) {
+        reevaluationRequested = true;
         return;
     }
 
     switchingInProgress = true;
 
     try {
+        updateCoolingDemand();
 
-        log(
-            `${reason} Remko AC wird ausgeschaltet.`,
-            'info'
-        );
+        const indoor = getIndoorTemperature();
+        const outdoor = getOutdoorTemperature();
+        const power = getPowerState();
 
+        if (
+            !Number.isFinite(indoor) ||
+            !Number.isFinite(outdoor)
+        ) {
+            log(
+                'Ungültige Temperaturwerte. ' +
+                'Automatisches Einschalten gesperrt.',
+                'warn'
+            );
+            return;
+        }
 
-        await setStateAsync(
-            REMKO_POWER,
-            false,
-            false
-        );
+        if (power === null) {
+            log(
+                'Unbekannter Klima-Power-Status. ' +
+                'Keine Schaltung ausgeführt.',
+                'warn'
+            );
+            return;
+        }
 
-        await wait(500);
+        /*
+         * Ausschalten hat Vorrang.
+         */
+        if (power === true) {
+            if (indoor < STOP_THRESHOLD) {
+                await switchOffAirConditioner(
+                    'Innentemperatur: ' + indoor + ' °C.'
+                );
+                return;
+            }
 
+            if (outdoor < OUTDOOR_STOP_THRESHOLD) {
+                await switchOffAirConditioner(
+                    'Außentemperatur: ' + outdoor + ' °C.'
+                );
+                return;
+            }
 
-        await setStateAsync(
-            REMKO_RESEND,
-            true,
-            false
-        );
+            if (windowOffRequired()) {
+                await switchOffAirConditioner(
+                    'Fenster länger als ' +
+                    WINDOW_OPEN_DELAY +
+                    ' Sekunden offen. ' +
+                    getWindowStatusText() + '.'
+                );
+                return;
+            }
+        }
 
-        await wait(250);
-
-
-        await setStateAsync(
-            REMKO_RESEND,
-            false,
-            true
-        );
-
-
-        log(
-            'Remko AC Ausschaltsequenz abgeschlossen.',
-            'info'
-        );
+        /*
+         * Einschalten nur bei vollständiger Freigabe.
+         */
+        if (power === false && maySwitchOn()) {
+            await switchOnAirConditioner();
+        }
 
     } catch (error) {
-
         log(
-            `Fehler beim Ausschalten der Remko AC: ` +
-            `${error.stack || error}`,
+            'Remko Steuerungsfehler: ' +
+            (error.stack || error),
             'error'
         );
 
     } finally {
-
         switchingInProgress = false;
 
-
         if (reevaluationRequested) {
-
             reevaluationRequested = false;
 
             setTimeout(() => {
                 evaluateAirConditioner(
-                    'Erneute Prüfung nach Schaltvorgang.'
+                    'Nachprüfung nach Schaltsequenz'
                 );
             }, 100);
         }
@@ -345,586 +446,185 @@ async function switchOffAirConditioner(reason) {
 }
 
 
-/* ============================================================
- * CENTRAL CONTROL
- * ============================================================ */
+/* =====================================================
+ * TIMER VERWALTUNG
+ * ===================================================== */
 
-async function evaluateAirConditioner(reason) {
-
-    /*
-     * Läuft gerade eine MQTT-Schaltsequenz,
-     * erst danach erneut prüfen.
-     */
-    if (switchingInProgress) {
-
-        reevaluationRequested = true;
-        return;
-    }
-
-
-    const indoorTemperature =
-        getIndoorTemperature();
-
-    const outdoorTemperature =
-        getOutdoorTemperature();
-
-    const windowsClosed =
-        areAllWindowsClosed();
-
-    const acIsOn =
-        isAirConditionerOn();
-
-
-    /*
-     * Temperaturwerte prüfen.
-     */
-    if (!Number.isFinite(indoorTemperature)) {
-
-        log(
-            `Klima-Prüfung abgebrochen: ` +
-            `ungültige Innentemperatur.`,
-            'warn'
-        );
-
-        return;
-    }
-
-
-    if (!Number.isFinite(outdoorTemperature)) {
-
-        log(
-            `Klima-Prüfung abgebrochen: ` +
-            `ungültige Außentemperatur.`,
-            'warn'
-        );
-
-        return;
-    }
-
-
-    /*
-     * ========================================================
-     * AC IST EINGESCHALTET
-     * ========================================================
-     */
-
-    if (acIsOn) {
-
-        /*
-         * Innentemperatur zu niedrig.
-         *
-         * Dieser Zustand hat Vorrang und braucht
-         * keine Fenster-Verzögerung.
-         */
-        if (indoorTemperature < STOP_THRESHOLD) {
-
-            await switchOffAirConditioner(
-                `Innentemperatur beträgt ` +
-                `${indoorTemperature} °C.`
-            );
-
-            return;
-        }
-
-
-        /*
-         * Außentemperatur zu niedrig.
-         */
-        if (
-            outdoorTemperature <
-            OUTDOOR_STOP_THRESHOLD
-        ) {
-
-            await switchOffAirConditioner(
-                `Außentemperatur beträgt ` +
-                `${outdoorTemperature} °C.`
-            );
-
-            return;
-        }
-
-
-        /*
-         * Fenster offen.
-         *
-         * Nicht sofort ausschalten:
-         * Fenster-Timer kümmert sich darum.
-         */
-        if (!windowsClosed) {
-
-            log(
-                `${reason} Klima bleibt vorerst an. ` +
-                `Mindestens ein Fenster ist offen. ` +
-                getWindowStatusText(),
-                'info'
-            );
-
-            return;
-        }
-
-
-        /*
-         * Alle Bedingungen weiterhin erfüllt.
-         */
-        return;
-    }
-
-
-    /*
-     * ========================================================
-     * AC IST AUSGESCHALTET
-     * ========================================================
-     */
-
-
-    /*
-     * Innen nicht warm genug.
-     */
-    if (
-        indoorTemperature <=
-        START_THRESHOLD
-    ) {
-
-        return;
-    }
-
-
-    /*
-     * Außen zu kalt.
-     */
-    if (
-        outdoorTemperature <
-        OUTDOOR_STOP_THRESHOLD
-    ) {
-
-        return;
-    }
-
-
-    /*
-     * Fenster offen.
-     */
-    if (!windowsClosed) {
-
-        return;
-    }
-
-
-    /*
-     * Alle Bedingungen erfüllt.
-     *
-     * Normalerweise wird diese Funktion nach Ablauf
-     * des Fenster-Schließen-Timers aufgerufen.
-     */
-    await switchOnAirConditioner();
-}
-
-
-/* ============================================================
- * WINDOW TIMER MANAGEMENT
- * ============================================================ */
-
-function startWindowOpenTimer() {
-
-    /*
-     * Sobald ein Fenster geöffnet wird,
-     * darf kein Einschalt-Timer mehr laufen.
-     */
-    if (windowCloseTimer !== null) {
-
-        clearTimeout(windowCloseTimer);
-        windowCloseTimer = null;
-
-        log(
-            'Fenster wurde geöffnet. ' +
-            'Wiedereinschalt-Timer abgebrochen.',
-            'info'
-        );
-    }
-
-
-    /*
-     * Nur einen Ausschalt-Timer starten.
-     */
+function cancelOpenTimer() {
     if (windowOpenTimer !== null) {
-        return;
-    }
-
-
-    log(
-        `Mindestens ein Fenster ist offen. ` +
-        `Klima wird nach ${WINDOW_OPEN_DELAY / 1000} Sekunden ` +
-        `ausgeschaltet, falls weiterhin ein Fenster offen ist. ` +
-        getWindowStatusText(),
-        'info'
-    );
-
-
-    windowOpenTimer = setTimeout(
-        async () => {
-
-            windowOpenTimer = null;
-
-
-            try {
-
-                /*
-                 * Nach Ablauf nochmals den echten
-                 * Fensterzustand prüfen.
-                 */
-                if (!areAllWindowsClosed()) {
-
-                    await switchOffAirConditioner(
-                        `Mindestens ein Fenster ist seit ` +
-                        `${WINDOW_OPEN_DELAY / 1000} Sekunden offen. ` +
-                        getWindowStatusText() + '.'
-                    );
-
-                } else {
-
-                    log(
-                        `Beide Fenster wurden rechtzeitig geschlossen. ` +
-                        `Klima bleibt an.`,
-                        'info'
-                    );
-                }
-
-            } catch (error) {
-
-                log(
-                    `Fehler im Fenster-Offen-Timer: ` +
-                    `${error.stack || error}`,
-                    'error'
-                );
-            }
-
-        },
-        WINDOW_OPEN_DELAY
-    );
-}
-
-
-function startWindowCloseTimer() {
-
-    /*
-     * Beide Fenster geschlossen:
-     * eventuell laufenden Ausschalt-Timer abbrechen.
-     */
-    if (windowOpenTimer !== null) {
-
         clearTimeout(windowOpenTimer);
         windowOpenTimer = null;
+    }
+}
+
+
+function cancelCloseTimer() {
+    if (windowCloseTimer !== null) {
+        clearTimeout(windowCloseTimer);
+        windowCloseTimer = null;
+    }
+}
+
+
+function handleWindowChange(reason) {
+    const generation = ++windowGeneration;
+
+    if (areAllWindowsClosed()) {
+        cancelOpenTimer();
+        windowOpenSince = null;
+
+        // Nur beim Übergang von nicht vollständig
+        // geschlossen zu vollständig geschlossen
+        // eine neue Wartezeit beginnen.
+        if (windowsClosedSince === null) {
+            windowsClosedSince = Date.now();
+
+            restartAllowedAt =
+                windowsClosedSince + CLOSE_DELAY_MS;
+
+            log(
+                'Beide Fenster geschlossen. ' +
+                'Wiedereinschalten frühestens in ' +
+                WINDOW_CLOSE_DELAY + ' Sekunden.',
+                'info'
+            );
+        }
+
+        cancelCloseTimer();
+
+        const remaining = Math.max(
+            0,
+            restartAllowedAt - Date.now()
+        );
+
+        if (remaining > 0) {
+            windowCloseTimer = setTimeout(() => {
+                windowCloseTimer = null;
+
+                if (generation !== windowGeneration) return;
+                if (!areAllWindowsClosed()) return;
+
+                evaluateAirConditioner(
+                    'Fenster-Schließverzögerung abgelaufen'
+                );
+            }, remaining);
+        }
+
+        evaluateAirConditioner(reason);
+        return;
+    }
+
+    /*
+     * Mindestens ein Fenster ist offen
+     * oder der Zustand ist unbekannt.
+     */
+    cancelCloseTimer();
+    windowsClosedSince = null;
+    restartAllowedAt = Infinity;
+
+    if (windowOpenSince === null) {
+        windowOpenSince = Date.now();
 
         log(
-            'Beide Fenster geschlossen. ' +
-            'Ausschalt-Timer abgebrochen.',
+            'Fenster nicht vollständig geschlossen. ' +
+            'Ausschaltverzögerung: ' +
+            WINDOW_OPEN_DELAY + ' Sekunden. ' +
+            getWindowStatusText(),
             'info'
         );
     }
 
+    cancelOpenTimer();
 
-    /*
-     * Klima läuft bereits.
-     *
-     * Dann brauchen wir keinen Einschalt-Timer.
-     */
-    if (isAirConditionerOn()) {
-        return;
-    }
-
-
-    /*
-     * Nur einen Einschalt-Timer starten.
-     */
-    if (windowCloseTimer !== null) {
-        return;
-    }
-
-
-    log(
-        `Beide Fenster sind geschlossen. ` +
-        `Bedingungen werden nach ` +
-        `${WINDOW_CLOSE_DELAY / 1000} Sekunden geprüft.`,
-        'info'
+    const remaining = Math.max(
+        0,
+        OPEN_DELAY_MS -
+        (Date.now() - windowOpenSince)
     );
 
+    windowOpenTimer = setTimeout(() => {
+        windowOpenTimer = null;
 
-    windowCloseTimer = setTimeout(
-        async () => {
+        if (generation !== windowGeneration) return;
+        if (areAllWindowsClosed()) return;
 
-            windowCloseTimer = null;
+        evaluateAirConditioner(
+            'Fenster-Offenverzögerung abgelaufen'
+        );
+    }, remaining);
 
-
-            try {
-
-                /*
-                 * Fenster müssen während der ganzen
-                 * Verzögerung geschlossen geblieben sein.
-                 */
-                if (!areAllWindowsClosed()) {
-
-                    log(
-                        `Wiedereinschalten abgebrochen. ` +
-                        `Mindestens ein Fenster ist wieder offen.`,
-                        'info'
-                    );
-
-                    return;
-                }
-
-
-                await evaluateAirConditioner(
-                    `Beide Fenster sind seit ` +
-                    `${WINDOW_CLOSE_DELAY / 1000} Sekunden geschlossen.`
-                );
-
-            } catch (error) {
-
-                log(
-                    `Fehler im Fenster-Geschlossen-Timer: ` +
-                    `${error.stack || error}`,
-                    'error'
-                );
-            }
-
-        },
-        WINDOW_CLOSE_DELAY
-    );
+    evaluateAirConditioner(reason);
 }
 
 
-/* ============================================================
- * INDOOR TEMPERATURE
- * ============================================================ */
+/* =====================================================
+ * TEMPERATUR-EREIGNISSE
+ * ===================================================== */
 
-on(
-    {
-        id: INDOOR_TEMPERATURE,
-        change: 'ne'
-    },
-
-    async event => {
-
-        const currentTemperature =
-            Number(event.state.val);
-
-        const previousTemperature =
-            Number(event.oldState?.val);
+on({
+    id: INDOOR_TEMPERATURE,
+    change: 'ne'
+}, () => {
+    evaluateAirConditioner(
+        'Innentemperatur geändert'
+    );
+});
 
 
-        if (
-            !Number.isFinite(currentTemperature) ||
-            !Number.isFinite(previousTemperature)
-        ) {
-            return;
-        }
+on({
+    id: OUTDOOR_TEMPERATURE,
+    change: 'ne'
+}, () => {
+    evaluateAirConditioner(
+        'Außentemperatur geändert'
+    );
+});
 
 
-        try {
+/* =====================================================
+ * FENSTER-EREIGNISSE
+ * ===================================================== */
 
-            /*
-             * Einschalt-Schwelle überschritten.
-             */
-            if (
-                currentTemperature > START_THRESHOLD &&
-                previousTemperature <= START_THRESHOLD
-            ) {
-
-                /*
-                 * Wenn beide Fenster geschlossen sind,
-                 * kann direkt geprüft werden.
-                 *
-                 * Die Fenster-Verzögerung ist insbesondere
-                 * für das Wieder-Schließen gedacht.
-                 */
-                await evaluateAirConditioner(
-                    `Innentemperatur ist auf ` +
-                    `${currentTemperature} °C gestiegen.`
-                );
-            }
+on({
+    id: [WINDOW_1, WINDOW_2],
+    change: 'ne'
+}, () => {
+    handleWindowChange(
+        'Fensterzustand geändert'
+    );
+});
 
 
-            /*
-             * Ausschalt-Schwelle unterschritten.
-             */
-            else if (
-                currentTemperature < STOP_THRESHOLD &&
-                previousTemperature >= STOP_THRESHOLD
-            ) {
-
-                await evaluateAirConditioner(
-                    `Innentemperatur ist auf ` +
-                    `${currentTemperature} °C gefallen.`
-                );
-            }
-
-
-        } catch (error) {
-
-            log(
-                `Fehler bei Innentemperatur-Ereignis: ` +
-                `${error.stack || error}`,
-                'error'
-            );
-        }
-    }
-);
-
-
-/* ============================================================
- * OUTDOOR TEMPERATURE
- * ============================================================ */
-
-on(
-    {
-        id: OUTDOOR_TEMPERATURE,
-        change: 'ne'
-    },
-
-    async event => {
-
-        const currentTemperature =
-            Number(event.state.val);
-
-        const previousTemperature =
-            Number(event.oldState?.val);
-
-
-        if (
-            !Number.isFinite(currentTemperature) ||
-            !Number.isFinite(previousTemperature)
-        ) {
-            return;
-        }
-
-
-        try {
-
-            /*
-             * Außentemperatur fällt unter Grenzwert.
-             */
-            if (
-                currentTemperature < OUTDOOR_STOP_THRESHOLD &&
-                previousTemperature >= OUTDOOR_STOP_THRESHOLD
-            ) {
-
-                await evaluateAirConditioner(
-                    `Außentemperatur ist auf ` +
-                    `${currentTemperature} °C gefallen.`
-                );
-            }
-
-
-            /*
-             * Außentemperatur steigt wieder über Grenzwert.
-             */
-            else if (
-                currentTemperature >= OUTDOOR_STOP_THRESHOLD &&
-                previousTemperature < OUTDOOR_STOP_THRESHOLD
-            ) {
-
-                await evaluateAirConditioner(
-                    `Außentemperatur ist auf ` +
-                    `${currentTemperature} °C gestiegen.`
-                );
-            }
-
-
-        } catch (error) {
-
-            log(
-                `Fehler bei Außentemperatur-Ereignis: ` +
-                `${error.stack || error}`,
-                'error'
-            );
-        }
-    }
-);
-
-
-/* ============================================================
- * WINDOWS
- * ============================================================ */
-
-on(
-    {
-        id: [
-            WINDOW_1,
-            WINDOW_2
-        ],
-        change: 'ne'
-    },
-
-    event => {
-
-        try {
-
-            /*
-             * Mindestens ein Fenster offen.
-             */
-            if (!areAllWindowsClosed()) {
-
-                startWindowOpenTimer();
-
-                return;
-            }
-
-
-            /*
-             * Beide Fenster geschlossen.
-             */
-            startWindowCloseTimer();
-
-
-        } catch (error) {
-
-            log(
-                `Fehler bei Fenster-Ereignis: ` +
-                `${error.stack || error}`,
-                'error'
-            );
-        }
-    }
-);
-
-
-/* ============================================================
- * SCRIPT START
- * ============================================================ */
+/* =====================================================
+ * SCRIPTSTART
+ * ===================================================== */
 
 log(
-    `Remko Klimaautomatik gestartet. ` +
-    `EIN: innen > ${START_THRESHOLD} °C, ` +
-    `außen >= ${OUTDOOR_STOP_THRESHOLD} °C, ` +
-    `beide Fenster geschlossen. ` +
-    `AUS: innen < ${STOP_THRESHOLD} °C, ` +
-    `außen < ${OUTDOOR_STOP_THRESHOLD} °C ` +
-    `oder Fenster länger als ` +
-    `${WINDOW_OPEN_DELAY / 1000} Sekunden offen. ` +
-    `Wiedereinschalten nach ` +
-    `${WINDOW_CLOSE_DELAY / 1000} Sekunden ` +
-    `mit geschlossenen Fenstern.`,
+    'Remko Klimaautomatik gestartet. ' +
+    'EIN über ' + START_THRESHOLD + ' °C, ' +
+    'AUS unter ' + STOP_THRESHOLD + ' °C. ' +
+    'Außengrenze: ' + OUTDOOR_STOP_THRESHOLD + ' °C. ' +
+    'Fenster AUF: ' + WINDOW_OPEN_DELAY + ' s, ' +
+    'Fenster ZU: ' + WINDOW_CLOSE_DELAY + ' s.',
     'info'
 );
 
+// Initiale Temperatur-Hysterese bestimmen.
+// Im Zwischenbereich den aktuellen Power-Zustand
+// als Ausgangspunkt verwenden.
+const initialIndoor = getIndoorTemperature();
 
-/*
- * Beim Scriptstart einmal den aktuellen Zustand prüfen.
- *
- * Bei offenen Fenstern wird gegebenenfalls bereits
- * der Ausschalt-Timer gestartet.
- */
-setTimeout(() => {
-
-    if (areAllWindowsClosed()) {
-
-        evaluateAirConditioner(
-            'Initiale Prüfung nach Scriptstart.'
-        );
-
+if (Number.isFinite(initialIndoor)) {
+    if (initialIndoor > START_THRESHOLD) {
+        coolingDemand = true;
+    } else if (initialIndoor < STOP_THRESHOLD) {
+        coolingDemand = false;
     } else {
-
-        startWindowOpenTimer();
+        coolingDemand = getPowerState() === true;
     }
+}
 
+// Aktuellen Fensterstatus beim Start berücksichtigen.
+setTimeout(() => {
+    handleWindowChange('Initialprüfung nach Scriptstart');
 }, 2000);
