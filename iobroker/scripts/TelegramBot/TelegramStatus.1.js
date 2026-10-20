@@ -10,35 +10,8 @@ const ID_WASSERTANK_PROZENT =
 const ID_WASSERTANK_LITER =
     'mqtt.0.waterlevel.volume_liters';
 
-
-// --------------------------------------------------
-// Konfiguration
-// --------------------------------------------------
-
-const WATER_FILTER_SIZE = 5;
-
-/*
- * Den Tankwert nur in diesem Abstand auswerten.
- * Häufigere MQTT-Updates des Ultraschallsensors werden ignoriert.
- */
-const WATER_SAMPLE_INTERVAL_MINUTES = 3;
-
-/*
- * Änderungen unter diesem Wert werden ignoriert.
- */
-const WATER_MIN_CHANGE_LITERS = 5;
-
-/*
- * Maximal erlaubte Änderung zwischen zwei
- * ausgewerteten Messwerten.
- *
- * Beispiel:
- * 500 Liter bedeutet:
- * Ein Sprung von 3800 auf 0 wird verworfen.
- *
- * Diesen Wert später an deine Messfrequenz anpassen.
- */
-const WATER_MAX_CHANGE_LITERS = 500;
+// Ab diesem Alter einen Hinweis in der Tagesübersicht anzeigen.
+const SENSOR_STALE_AFTER_MINUTES = 60;
 
 
 // --------------------------------------------------
@@ -51,27 +24,15 @@ const ID_MIN_TEMP =
 const ID_MAX_TEMP =
     '0_userdata.0.telegram.tagesstatistik.max_temp';
 
-const ID_WATER_COLLECTED =
-    '0_userdata.0.telegram.tagesstatistik.water_collected';
+// Eigene Datenpunkte: Der bisherige Filterwert ist kein Vortagesstand.
+const ID_DAILY_VOLUME =
+    '0_userdata.0.telegram.tagesstatistik.daily_volume';
 
-const ID_WATER_USED =
-    '0_userdata.0.telegram.tagesstatistik.water_used';
-
-const ID_WATER_BALANCE =
-    '0_userdata.0.telegram.tagesstatistik.water_balance';
-
-const ID_LAST_VOLUME =
-    '0_userdata.0.telegram.tagesstatistik.last_volume';
+const ID_DAILY_VOLUME_DATE =
+    '0_userdata.0.telegram.tagesstatistik.daily_volume_date';
 
 const ID_STATISTICS_DATE =
     '0_userdata.0.telegram.tagesstatistik.date';
-
-
-// --------------------------------------------------
-// Interner Messwert-Puffer
-// --------------------------------------------------
-
-let waterValues = [];
 
 
 // --------------------------------------------------
@@ -119,29 +80,41 @@ function getLocalDateKey() {
 }
 
 
-function getMedian(values) {
+function getPreviousDateKey() {
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    return formatDate(yesterday, 'YYYY-MM-DD');
+}
 
-    if (values.length === 0) {
+
+function getTankVolume() {
+    const liters = getNumber(ID_WASSERTANK_LITER);
+    return liters !== null && liters >= 0 ? liters : null;
+}
+
+
+function formatTankBar(percent) {
+    const filled = Math.round(Math.max(0, Math.min(100, percent)) / 10);
+    return '█'.repeat(filled) + '░'.repeat(10 - filled);
+}
+
+
+function getSensorWarning(id, label) {
+    const state = getState(id);
+    // ts ist die letzte Aktualisierung, lc nur die letzte Wertänderung.
+    if (!state || !Number.isFinite(state.ts) || state.ts <= 0) {
+        return `⚠️ ${label}: Zeitpunkt der letzten Messung unbekannt`;
+    }
+
+    const ageMinutes = Math.floor((Date.now() - state.ts) / 60000);
+    if (ageMinutes < SENSOR_STALE_AFTER_MINUTES) {
         return null;
     }
 
-    const sorted = [...values].sort(
-        (a, b) => a - b
-    );
-
-    const middle = Math.floor(
-        sorted.length / 2
-    );
-
-    if (sorted.length % 2 === 0) {
-
-        return (
-            sorted[middle - 1] +
-            sorted[middle]
-        ) / 2;
-    }
-
-    return sorted[middle];
+    const age = ageMinutes < 120
+        ? `${ageMinutes} Minuten`
+        : `${Math.floor(ageMinutes / 60)} Stunden`;
+    return `⚠️ ${label}: letzte Aktualisierung vor ${age}`;
 }
 
 
@@ -176,51 +149,24 @@ createState(
 
 
 createState(
-    ID_WATER_COLLECTED,
-    0,
-    {
-        type: 'number',
-        name: 'Aufgefangenes Wasser',
-        unit: 'l',
-        read: true,
-        write: true
-    }
-);
-
-
-createState(
-    ID_WATER_USED,
-    0,
-    {
-        type: 'number',
-        name: 'Entnommenes Wasser',
-        unit: 'l',
-        read: true,
-        write: true
-    }
-);
-
-
-createState(
-    ID_WATER_BALANCE,
-    0,
-    {
-        type: 'number',
-        name: 'Absolute Wasseränderung des Tages',
-        unit: 'l',
-        read: true,
-        write: true
-    }
-);
-
-
-createState(
-    ID_LAST_VOLUME,
+    ID_DAILY_VOLUME,
     null,
     {
         type: 'number',
-        name: 'Letzter geglätteter Tankinhalt',
+        name: 'Tankinhalt bei der letzten Tagesübersicht',
         unit: 'l',
+        read: true,
+        write: true
+    }
+);
+
+
+createState(
+    ID_DAILY_VOLUME_DATE,
+    '',
+    {
+        type: 'string',
+        name: 'Datum des gespeicherten Tages-Tankstands',
         read: true,
         write: true
     }
@@ -317,222 +263,14 @@ on({
 
 
 // --------------------------------------------------
-// Tankmessung glätten und auswerten
-// --------------------------------------------------
-
-function evaluateWaterLevel() {
-
-    ensureCurrentDay();
-
-    const rawVolume =
-        getNumber(ID_WASSERTANK_LITER);
-
-    if (rawVolume === null) {
-        return;
-    }
-
-
-    /*
-     * Negative Werte sind unmöglich.
-     */
-    if (rawVolume < 0) {
-
-        log(
-            `Negativer Tankwert verworfen: ${rawVolume} Liter`,
-            'warn'
-        );
-
-        return;
-    }
-
-
-    // Messwert in Median-Puffer aufnehmen
-
-    waterValues.push(rawVolume);
-
-
-    // Puffergröße begrenzen
-
-    while (
-        waterValues.length > WATER_FILTER_SIZE
-    ) {
-        waterValues.shift();
-    }
-
-
-    /*
-     * Erst auswerten, wenn genügend
-     * Messwerte vorhanden sind.
-     */
-    if (
-        waterValues.length < WATER_FILTER_SIZE
-    ) {
-
-        log(
-            `Tankfilter wird gefüllt: ${waterValues.length}/${WATER_FILTER_SIZE}`
-        );
-
-        return;
-    }
-
-
-    const filteredVolume =
-        getMedian(waterValues);
-
-
-    if (filteredVolume === null) {
-        return;
-    }
-
-
-    const lastVolume =
-        getNumber(ID_LAST_VOLUME);
-
-
-    /*
-     * Erster gültiger Messwert
-     */
-    if (lastVolume === null) {
-
-        setState(
-            ID_LAST_VOLUME,
-            filteredVolume,
-            true
-        );
-
-        log(
-            `Tank Referenzwert gesetzt: ${filteredVolume.toFixed(0)} Liter`
-        );
-
-        return;
-    }
-
-
-    const difference =
-        filteredVolume - lastVolume;
-
-
-    /*
-     * Kleine Schwankungen ignorieren
-     */
-    if (
-        Math.abs(difference) <
-        WATER_MIN_CHANGE_LITERS
-    ) {
-        return;
-    }
-
-
-    /*
-     * Großen Sprung als Sensorfehler behandeln.
-     *
-     * WICHTIG:
-     * Der Referenzwert wird hier NICHT verändert.
-     */
-    if (
-        Math.abs(difference) >
-        WATER_MAX_CHANGE_LITERS
-    ) {
-
-        log(
-            [
-                'Unplausibler Tanksprung verworfen:',
-                `${lastVolume.toFixed(0)} →`,
-                `${filteredVolume.toFixed(0)} Liter`,
-                `(${difference.toFixed(0)} Liter)`
-            ].join(' '),
-            'warn'
-        );
-
-        return;
-    }
-
-
-    // Wasser hinzugekommen
-
-    if (difference > 0) {
-
-        const collected =
-            getNumber(ID_WATER_COLLECTED) || 0;
-
-        setState(
-            ID_WATER_COLLECTED,
-            collected + difference,
-            true
-        );
-
-        const balance =
-            getNumber(ID_WATER_BALANCE) || 0;
-
-        setState(
-            ID_WATER_BALANCE,
-            balance + difference,
-            true
-        );
-
-        log(
-            `Wasser aufgefangen: +${difference.toFixed(0)} Liter`
-        );
-    }
-
-
-    // Wasser entnommen
-
-    if (difference < 0) {
-
-        const used =
-            getNumber(ID_WATER_USED) || 0;
-
-        setState(
-            ID_WATER_USED,
-            used + Math.abs(difference),
-            true
-        );
-
-        const balance =
-            getNumber(ID_WATER_BALANCE) || 0;
-
-        setState(
-            ID_WATER_BALANCE,
-            balance + difference,
-            true
-        );
-
-        log(
-            `Wasser entnommen: ${Math.abs(difference).toFixed(0)} Liter`
-        );
-    }
-
-
-    /*
-     * Nur plausible Änderungen werden
-     * als neuer Referenzwert gespeichert.
-     */
-    setState(
-        ID_LAST_VOLUME,
-        filteredVolume,
-        true
-    );
-}
-
-
-/*
- * Der Sensor darf beliebig oft neue Werte liefern. Für die Statistik wird
- * lediglich alle drei Minuten eine Stichprobe in den Medianfilter aufgenommen.
- */
-schedule(
-    `*/${WATER_SAMPLE_INTERVAL_MINUTES} * * * *`,
-    evaluateWaterLevel
-);
-
-
-// --------------------------------------------------
 // Tagesübersicht
 // --------------------------------------------------
 
-function getDailyStatus() {
+function getDailyStatus(liters = getTankVolume()) {
 
     ensureCurrentDay();
+
+    const currentTemp = getNumber(ID_TEMPERATUR);
 
     const minTemp =
         getNumber(ID_MIN_TEMP);
@@ -540,20 +278,14 @@ function getDailyStatus() {
     const maxTemp =
         getNumber(ID_MAX_TEMP);
 
-    const collected =
-        getNumber(ID_WATER_COLLECTED) || 0;
-
-    const used =
-        getNumber(ID_WATER_USED) || 0;
-
-    const balance =
-        getNumber(ID_WATER_BALANCE) || 0;
-
     const percent =
         getNumber(ID_WASSERTANK_PROZENT);
 
-    const liters =
-        getNumber(ID_WASSERTANK_LITER);
+    const previousVolume = getNumber(ID_DAILY_VOLUME);
+    const previousDate = getState(ID_DAILY_VOLUME_DATE);
+    const hasPreviousVolume = previousVolume !== null &&
+        previousVolume >= 0 && previousDate &&
+        previousDate.val === getPreviousDateKey();
 
 
     const lines = [
@@ -562,6 +294,12 @@ function getDailyStatus() {
         '🌡 Wetter'
     ];
 
+
+    if (currentTemp !== null && currentTemp >= -50 && currentTemp <= 60) {
+        lines.push(`🌡 Aktuell: ${formatTemperature(currentTemp)} °C`);
+    } else {
+        lines.push('Aktuelle Temperatur nicht verfügbar');
+    }
 
     if (
         minTemp !== null &&
@@ -583,40 +321,43 @@ function getDailyStatus() {
         );
     }
 
+    const temperatureWarning = getSensorWarning(ID_TEMPERATUR, 'Temperatursensor');
+    if (temperatureWarning) {
+        lines.push(temperatureWarning);
+    }
+
     lines.push('');
     lines.push('💧 Wasser');
 
 
-    lines.push(
-        `🌧 Aufgefangen: ${formatLiters(collected)} Liter`
-    );
+    if (liters !== null) {
+        if (percent !== null && percent >= 0 && percent <= 100) {
+            lines.push(`💧 Tankstand: ${percent.toFixed(0)} %`);
+            lines.push(formatTankBar(percent));
+        }
+        lines.push(`🚰 ${formatLiters(liters)} Liter`);
 
-
-    lines.push(
-        `🚰 Entnommen: ${formatLiters(used)} Liter`
-    );
-
-
-    lines.push(
-        `➕/➖ Änderung: ${balance >= 0 ? '+' : ''}${formatLiters(balance)} Liter`
-    );
-
-    if (
-        percent !== null &&
-        liters !== null
-    ) {
-
-        lines.push('');
-
-        lines.push(
-            `💧 Tankstand: ${percent.toFixed(0)} %`
-        );
-
-        lines.push(
-            `🚰 ${formatLiters(liters)} Liter`
-        );
+        if (hasPreviousVolume) {
+            const difference = Math.round(liters) - Math.round(previousVolume);
+            lines.push(
+                `➕/➖ Differenz zum Vortag: ${difference >= 0 ? '+' : ''}${formatLiters(difference)} Liter`
+            );
+        } else {
+            lines.push('➕/➖ Differenz zum Vortag: noch kein Vergleichswert');
+        }
+    } else {
+        lines.push('Tankdaten nicht verfügbar');
     }
 
+
+    const tankWarning = getSensorWarning(ID_WASSERTANK_LITER, 'Tankinhalt');
+    const percentWarning = getSensorWarning(ID_WASSERTANK_PROZENT, 'Tankfüllstand');
+    if (tankWarning) {
+        lines.push(tankWarning);
+    }
+    if (percentWarning) {
+        lines.push(percentWarning);
+    }
 
     lines.push('');
 
@@ -642,10 +383,6 @@ function resetDailyStatistics() {
     const currentTemperature =
         getNumber(ID_TEMPERATUR);
 
-    const currentVolume =
-        getNumber(ID_WASSERTANK_LITER);
-
-
     setState(
         ID_MIN_TEMP,
         currentTemperature,
@@ -661,44 +398,10 @@ function resetDailyStatistics() {
 
 
     setState(
-        ID_WATER_COLLECTED,
-        0,
-        true
-    );
-
-
-    setState(
-        ID_WATER_USED,
-        0,
-        true
-    );
-
-
-    setState(
-        ID_WATER_BALANCE,
-        0,
-        true
-    );
-
-
-    setState(
-        ID_LAST_VOLUME,
-        currentVolume,
-        true
-    );
-
-
-    setState(
         ID_STATISTICS_DATE,
         getLocalDateKey(),
         true
     );
-
-
-    /*
-     * Medianfilter neu beginnen.
-     */
-    waterValues = [];
 
 
     log(
@@ -732,8 +435,9 @@ function ensureCurrentDay() {
 
 function sendDailyStatus() {
 
-    const message =
-        getDailyStatus();
+    // Genau den Tankstand speichern, der auch in der Nachricht steht.
+    const liters = getTankVolume();
+    const message = getDailyStatus(liters);
 
 
     sendTo(
@@ -744,6 +448,13 @@ function sendDailyStatus() {
             text: message
         }
     );
+
+
+    // Nur gültige Werte als Vergleich für die morgige Übersicht speichern.
+    if (liters !== null) {
+        setState(ID_DAILY_VOLUME, liters, true);
+        setState(ID_DAILY_VOLUME_DATE, getLocalDateKey(), true);
+    }
 
 
     log(
@@ -776,5 +487,5 @@ setTimeout(() => {
 
 
 log(
-    'Telegram Tagesstatistik mit Tankfilter gestartet.'
+    'Telegram Tagesstatistik mit Tankvergleich zum Vortag gestartet.'
 );
