@@ -1,6 +1,6 @@
 # 📊 Telegram-Tagesübersicht
 
-[TelegramStatus.1.js](TelegramStatus.1.js) sendet täglich um **21:00 Uhr** eine Übersicht zu Wetter und Wassertank an einen Telegram-Chat.
+[TelegramStatus.js](TelegramStatus.1.js) sendet täglich um **21:00 Uhr** eine Übersicht zu Wetter und Wassertank an einen Telegram-Chat.
 
 ## Inhalt der Nachricht
 
@@ -16,7 +16,7 @@ Die Tankdifferenz beschreibt die Änderung des Füllstands zwischen zwei Übersi
 
 1. ioBroker-JavaScript-Adapter und einen eingerichteten Telegram-Adapter mit Zugriff auf den Zielchat bereitstellen.
 2. Datenpunkte für Außentemperatur in °C, Tankfüllstand in Prozent und Tankinhalt in Litern bereitstellen.
-3. [TelegramStatus.1.js](TelegramStatus.1.js) als neues JavaScript-Skript anlegen.
+3. [TelegramStatus.js](TelegramStatus.1.js) als neues JavaScript-Skript anlegen.
 4. `TELEGRAM_INSTANCE` (hier `telegram.1`), `GROUP_CHAT_ID` und die drei Sensor-IDs anpassen.
 5. Skript aktivieren. Zum einmaligen Versandtest kann der auskommentierte Aufruf `//sendDailyStatus();` vorübergehend aktiviert werden; danach wieder auskommentieren.
 
