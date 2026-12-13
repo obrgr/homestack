@@ -9,6 +9,7 @@ JavaScript-Automationen für Temperatur, Fenster, Haushaltsgeräte und Energie i
 | [🧺 Waschmaschine](waschmaschine/README.md) | Start und Ende per Leistungsmessung erkennen und melden |
 | [📊 Telegram-Tagesübersicht](TelegramBot/README.md) | Wetter und Wassertank jeden Abend zusammenfassen |
 | [⚡ PowerStream-Manager](powerstream-manager/readme.md) | EcoFlow-Ausgangsleistung anhand des Netzbezugs regeln |
+| [🎄 Weihnachtsbeleuchtung](weihnachtsbeleuchtung/weihnachtsbeleuchtung.js) | Shelly täglich bei Sonnenuntergang einschalten und um 01:00 Uhr ausschalten |
 
 ## Einrichtung
 
