@@ -8,10 +8,13 @@ services:
     ports:
       - "8081:8081"
       - "2001:2001"
+      - "1883:1883"
+      - "1882:1882"
     volumes:
       - iobrokerdata:/opt/iobroker
       # Use /scripts as the mirror path in the JavaScript adapter settings.
       - ./iobroker/scripts:/scripts
+      - /opt/backup/iobroker:/opt/backup
 
   influxdb:
     restart: always
@@ -26,6 +29,7 @@ services:
       - 'env.influxdb'
     volumes:
       - influxdbdata:/var/lib/influxdb2
+      - /opt/backup/influxdb:/opt/backup
 
   grafana:
     restart: always
