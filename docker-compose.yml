@@ -10,6 +10,8 @@ services:
       - "2001:2001"
     volumes:
       - iobrokerdata:/opt/iobroker
+      # Use /scripts as the mirror path in the JavaScript adapter settings.
+      - ./iobroker/scripts:/scripts
 
   influxdb:
     restart: always
